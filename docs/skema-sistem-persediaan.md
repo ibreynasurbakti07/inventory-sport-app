@@ -1,161 +1,145 @@
-# Dokumentasi Skema Sistem Persediaan Olahraga
+# Skema Sistem Persediaan Sportstock
 
-## 1. Gambaran umum
+## Ruang lingkup dan akses
 
-Sistem ini mengelola katalog perlengkapan olahraga, pemasok, stok terkini, dan riwayat barang masuk atau keluar. Database menggunakan PostgreSQL pada Supabase. Skema SQL sumber berada di `backend/schema.sql`.
+Sportstock adalah sistem persediaan gudang untuk usaha mikro. Sistem mencatat katalog barang, saldo kuantitas, dokumen pergerakan barang, stok opname, laporan, dan kartu gudang. Harga jual hanya referensi katalog; tidak ada produksi, pembayaran, nilai transaksi, atau HPP.
 
-Skema terdiri dari empat entitas:
+Sistem menggunakan **satu akun Owner aktif** sebagai satu-satunya jenis akses. Tidak ada tingkatan Manager, SPV, atau karyawan. Owner mencatat dan memproses seluruh dokumen, termasuk dokumen yang dibuatnya sendiri. Tidak ada pemisahan tugas, akun operasional lain, undangan, atau UI untuk mengelola pengguna. Profil akun lama yang nonaktif tidak memperoleh akses ke data operasional.
 
-1. `categories` menyimpan kategori barang.
-2. `suppliers` menyimpan data pemasok.
-3. `products` menyimpan katalog barang dan jumlah stok terkini.
-4. `stock_movements` menyimpan riwayat perubahan stok.
+`current_app_role()` hanya mengembalikan Owner saat akun login adalah satu-satunya profil aktif. Database membatasi kolom tipe akses ke nilai `owner`; trigger profil menolak pembuatan akun tambahan dan memakai advisory transaction lock agar dua pendaftaran bersamaan tidak dapat melewati pemeriksaan. Bootstrap awal di README menetapkan satu pemilik aktif dan menonaktifkan profil lainnya.
 
-## 2. ERD
+## Alur persediaan
+
+| Dokumen | Dampak ke stok |
+| --- | --- |
+| Pembelian | Menambah stok |
+| Penjualan | Mengurangi stok |
+| Retur pembelian | Mengurangi stok |
+| Retur penjualan | Menambah stok |
+| Saldo awal | Mengisi saldo barang baru yang belum memiliki saldo/kartu |
+| Stok opname | Menyesuaikan saldo ke hasil hitung fisik; selisih disimpan |
+
+`record_stock_document` membuat dokumen berstatus pending beserta detail dan identitas pencatat. Pemilik meninjau lalu menyetujui atau menolak dokumen tersebut. Saat disetujui, saldo produk dan entri kartu gudang dibuat dalam transaksi database yang sama. Penolakan tidak mengubah saldo dan wajib disertai alasan.
+
+## ERD
 
 ```mermaid
 erDiagram
     CATEGORIES ||--o{ PRODUCTS : mengelompokkan
     SUPPLIERS o|--o{ PRODUCTS : memasok
-    PRODUCTS ||--o{ STOCK_MOVEMENTS : memiliki
+    AUTH_USERS ||--o| USER_PROFILES : memiliki_profil
+    AUTH_USERS o|--o{ STOCK_DOCUMENTS : mencatat
+    AUTH_USERS o|--o{ STOCK_DOCUMENTS : memproses
+    STOCK_DOCUMENTS ||--|{ STOCK_DOCUMENT_LINES : memiliki
+    PRODUCTS ||--o{ STOCK_DOCUMENT_LINES : dirinci
+    STOCK_DOCUMENTS ||--o{ WAREHOUSE_CARD_ENTRIES : menghasilkan
+    STOCK_DOCUMENT_LINES ||--o| WAREHOUSE_CARD_ENTRIES : perubahan_saldo
+    PRODUCTS ||--o{ WAREHOUSE_CARD_ENTRIES : memiliki_kartu
+    AUTH_USERS o|--o{ WAREHOUSE_CARD_ENTRIES : mencatat_perubahan
 
     CATEGORIES {
         uuid id PK
         text name UK
-        timestamptz created_at
     }
-
     SUPPLIERS {
         uuid id PK
         text name UK
         text phone
         text email
-        timestamptz created_at
     }
-
     PRODUCTS {
         uuid id PK
         uuid category_id FK
         uuid supplier_id FK "nullable"
         text name
+        text brand
         text sku UK
         text unit
-        integer stock
+        bigint selling_price "referensi katalog; nullable"
+        integer stock "saldo sistem"
         integer min_stock
-        numeric price
-        timestamptz created_at
-        timestamptz updated_at
     }
-
-    STOCK_MOVEMENTS {
+    AUTH_USERS {
         uuid id PK
+        text email
+    }
+    USER_PROFILES {
+        uuid user_id PK_FK
+        text display_name
+        text role "owner; satu-satunya jenis akses"
+        boolean is_active
+    }
+    STOCK_DOCUMENTS {
+        uuid id PK
+        text document_no UK
+        text document_type
+        date document_date
+        text partner_name "vendor atau mitra"
+        text purchase_location "lokasi/kanal pembelian"
+        text received_by "penerima pembelian"
+        text handled_by "pelaksana opname/petugas gudang"
+        uuid recorded_by FK "auth.users"
+        text recorded_by_email
+        uuid approved_by FK "auth.users nullable"
+        text approved_by_email
+        uuid rejected_by FK "auth.users nullable"
+        text rejected_by_email
+        timestamptz approved_at
+        timestamptz rejected_at
+        text status "pending, approved, rejected"
+        text rejection_reason
+        text note
+    }
+    STOCK_DOCUMENT_LINES {
+        uuid id PK
+        uuid document_id FK
+        uuid product_id FK
+        integer quantity
+        integer system_stock
+        integer physical_stock "nullable"
+        integer difference "nullable"
+        text counted_by "nullable"
+    }
+    WAREHOUSE_CARD_ENTRIES {
+        uuid id PK
+        uuid document_id FK
+        uuid document_line_id FK_UK
         uuid product_id FK
         text movement_type
         integer quantity
-        text note
-        timestamptz created_at
+        integer stock_before
+        integer stock_after
+        uuid created_by FK
     }
 ```
 
-### Makna relasi
+`AUTH_USERS` adalah `auth.users` milik Supabase. Hubungan `USER_PROFILES` tetap satu profil per user; aturan satu profil aktif diterapkan melalui fungsi akses dan bootstrap, bukan oleh bentuk ERD. Profil nonaktif lama dapat tetap tersimpan. Perubahan saldo opname tanpa selisih disimpan sebagai dokumen, tetapi tidak membuat entri kartu karena saldonya tidak berubah.
 
-- **Kategori ke barang: satu ke banyak.** Satu kategori dapat memiliki banyak barang. Setiap barang harus memiliki tepat satu kategori karena `products.category_id` wajib diisi. Kategori yang masih dipakai barang tidak dapat dihapus (`ON DELETE RESTRICT`).
-- **Pemasok ke barang: satu ke banyak, opsional pada barang.** Satu pemasok dapat memasok banyak barang. Barang boleh tidak mempunyai pemasok (`supplier_id` bernilai `NULL`). Jika pemasok dihapus, barang tetap ada dan `supplier_id`-nya menjadi `NULL` (`ON DELETE SET NULL`).
-- **Barang ke mutasi: satu ke banyak.** Satu barang dapat mempunyai banyak catatan mutasi. Setiap mutasi harus mengacu ke satu barang. Barang yang mempunyai catatan mutasi tidak dapat dihapus (`ON DELETE RESTRICT`).
+## Aturan data dan audit
 
-## 3. Data dictionary
+- `products.stock` adalah kuantitas, bukan nilai rupiah. `brand` dan `selling_price` menjadi informasi katalog; harga tidak dipakai dalam nilai transaksi, nilai persediaan, atau HPP.
+- Katalog seed memuat 63 barang dari enam kategori. Jumlah contoh bersifat demo, bukan hasil hitung fisik. `on conflict (sku) do nothing` mencegah seed menimpa katalog yang sudah ada.
+- Jenis dokumen terbatas pada `purchase`, `sale`, `purchase_return`, `sales_return`, `stocktake`, dan `opening`. Saldo awal hanya bisa dibuat untuk barang yang belum memiliki saldo/kartu.
+- Pembelian wajib mencatat vendor, lokasi/kanal, dan penerima. Laporan pergerakan menampilkan data tersebut bersama pencatat akun dan pemroses dokumen.
+- Pada stok opname, `system_stock` adalah saldo ketika dokumen dicatat; `physical_stock` adalah hasil hitung; selisihnya `physical_stock - system_stock`. `counted_by` menyimpan nama penghitung dan `handled_by` menyimpan penanggung jawab opname.
+- `recorded_by` dan email-nya diambil otomatis dari sesi. `approved_by` atau `rejected_by` mengidentifikasi pemilik yang memproses dokumen. Satu akun dapat menjadi pencatat dan pemroses.
+- Dokumen pending/ditolak tidak mengubah saldo. Persetujuan memeriksa stok terbaru lalu memperbarui saldo dan kartu gudang atomik. Pengeluaran/retur pembelian yang melebihi stok ditolak.
+- Setiap produk hanya boleh muncul sekali dalam satu dokumen. Data katalog dan dokumen yang dirujuk tidak dapat dihapus agar jejak stok terjaga.
+- `SALDO-AWAL-SKEMA-V1` memasukkan saldo produk yang ada saat skema diterapkan sebagai entri awal kartu. Tabel `stock_movements` lama tidak lagi digunakan aplikasi; mutasi legacy tidak dicampurkan ke kartu baru.
 
-Semua kolom `id` bertipe UUID dan dibuat otomatis menggunakan `gen_random_uuid()`. Kolom waktu menggunakan zona waktu PostgreSQL dan nilai bawaan `now()`.
+## Alur pengguna tunggal
 
-### `categories`
+1. Pemilik membuat barang, kategori, pemasok, dan batas minimum melalui aplikasi.
+2. Pemilik mencatat pembelian, penjualan, retur, atau hasil stok opname. **Tambah stok** membuka dokumen pembelian; **Kurangi stok** membuka dokumen penjualan. Identitas akun pencatat tercatat otomatis.
+3. Untuk pembelian, pemilik mengisi vendor, lokasi/kanal, dan nama penerima. Untuk stok opname, pemilik mengisi stok fisik, penghitung, serta penanggung jawab opname.
+4. Pemilik meninjau dokumen pending dan dapat menyetujui atau menolak. Jika saldo berubah sejak stok opname dicatat, persetujuan gagal dan hitung ulang diperlukan.
+5. Dokumen disetujui mengubah saldo dan kartu gudang. Laporan hanya memasukkan dokumen disetujui; kartu dan laporan dapat dicetak.
 
-| Kolom | Tipe | Aturan | Keterangan |
-| --- | --- | --- | --- |
-| `id` | `uuid` | Primary key | Identitas kategori. |
-| `name` | `text` | Wajib, unik | Nama kategori, misalnya Bola atau Raket. |
-| `created_at` | `timestamptz` | Default `now()` | Waktu kategori dibuat. |
+## Penerapan Supabase
 
-### `suppliers`
+1. Jalankan `backend/schema.sql` pada proyek Supabase untuk menyiapkan tabel, katalog demo, RLS, trigger, dan RPC.
+2. Buat satu akun pemilik melalui Supabase Auth Dashboard. Tidak ada formulir signup di aplikasi.
+3. Ikuti bagian **Bootstrap akun pemilik** di README untuk menetapkan akun tersebut sebagai Owner dan menonaktifkan semua profil lain.
+4. Isi URL proyek dan publishable key di `frontend/supabase-config.js`, lalu sajikan folder `frontend`.
 
-| Kolom | Tipe | Aturan | Keterangan |
-| --- | --- | --- | --- |
-| `id` | `uuid` | Primary key | Identitas pemasok. |
-| `name` | `text` | Wajib, unik | Nama pemasok. |
-| `phone` | `text` | Opsional | Nomor telepon pemasok. |
-| `email` | `text` | Opsional | Email pemasok. |
-| `created_at` | `timestamptz` | Default `now()` | Waktu pemasok dibuat. |
-
-### `products`
-
-| Kolom | Tipe | Aturan | Keterangan |
-| --- | --- | --- | --- |
-| `id` | `uuid` | Primary key | Identitas barang. |
-| `category_id` | `uuid` | FK, wajib | Mengacu ke `categories.id`. |
-| `supplier_id` | `uuid` | FK, opsional | Mengacu ke `suppliers.id`. |
-| `name` | `text` | Wajib | Nama barang. |
-| `sku` | `text` | Wajib, unik | Kode barang. |
-| `unit` | `text` | Wajib, default `pcs` | Satuan, misalnya pcs atau pasang. |
-| `stock` | `integer` | Wajib, default `0`, minimal `0` | Jumlah stok terkini. |
-| `min_stock` | `integer` | Wajib, default `5`, minimal `0` | Ambang untuk penanda stok menipis. |
-| `price` | `numeric(14,2)` | Wajib, default `0`, minimal `0` | Harga per satuan. |
-| `created_at` | `timestamptz` | Default `now()` | Waktu barang dibuat. |
-| `updated_at` | `timestamptz` | Default `now()` | Waktu barang dibuat atau stok diubah oleh trigger mutasi. |
-
-### `stock_movements`
-
-| Kolom | Tipe | Aturan | Keterangan |
-| --- | --- | --- | --- |
-| `id` | `uuid` | Primary key | Identitas mutasi. |
-| `product_id` | `uuid` | FK, wajib | Mengacu ke `products.id`. |
-| `movement_type` | `text` | Wajib, hanya `in` atau `out` | Jenis mutasi: barang masuk atau keluar. |
-| `quantity` | `integer` | Wajib, lebih dari `0` | Jumlah unit pada mutasi. |
-| `note` | `text` | Opsional | Catatan, misalnya pembelian atau penjualan. |
-| `created_at` | `timestamptz` | Default `now()` | Waktu mutasi dicatat. |
-
-## 4. Aturan dan alur stok
-
-`products.stock` adalah nilai stok terkini, sedangkan `stock_movements` mencatat perubahan yang terjadi.
-
-Trigger `stock_movement_updates_product` berjalan **sebelum** baris mutasi baru dimasukkan:
-
-- Untuk `movement_type = 'in'`, trigger menambahkan `quantity` ke `products.stock`.
-- Untuk `movement_type = 'out'`, trigger mengurangi stok hanya jika jumlahnya mencukupi.
-- Jika stok tidak cukup, trigger membatalkan mutasi dengan pesan `Stok tidak mencukupi untuk mutasi keluar.`
-- Setiap perubahan stok melalui trigger memperbarui `products.updated_at`.
-
-Perubahan stok dan catatan mutasi berada dalam transaksi database yang sama. Jika trigger menolak perubahan, insert mutasi ikut gagal.
-
-### Penambahan barang dengan stok awal
-
-Aplikasi menjalankan urutan berikut:
-
-1. Membuat atau menggunakan kategori dan pemasok.
-2. Membuat barang dengan stok awal `0`.
-3. Jika stok awal lebih dari nol, memasukkan mutasi `in` dengan catatan `Stok awal`.
-4. Trigger menambahkan jumlah tersebut ke stok barang.
-
-Cara ini memastikan stok awal tercatat dalam riwayat, bukan hanya mengubah angka stok tanpa catatan.
-
-## 5. Indeks dan batasan data
-
-- `categories.name`, `suppliers.name`, dan `products.sku` memiliki batasan unik.
-- Foreign key diberi indeks pada `products.category_id`, `products.supplier_id`, dan pasangan `stock_movements.product_id, created_at DESC`.
-- Batasan `CHECK` mencegah stok, stok minimum, harga, dan jumlah mutasi bernilai negatif atau tidak valid.
-- `pgcrypto` diaktifkan agar fungsi UUID tersedia pada instalasi Supabase yang memerlukannya.
-
-## 6. Akses dan RLS
-
-Row Level Security (RLS) diaktifkan pada seluruh tabel. Role `authenticated` mendapat izin penggunaan schema `public` dan operasi `SELECT`, `INSERT`, `UPDATE`, serta `DELETE`. Policy memberi izin tersebut kepada setiap pengguna yang sudah login.
-
-**Model akses saat ini menggunakan satu ruang persediaan bersama:** setiap akun yang login dapat melihat dan mengelola seluruh kategori, pemasok, barang, serta mutasi. Skema belum memiliki kolom pemilik seperti `user_id` atau pembatas data per organisasi. Jangan gunakan policy ini sebagai isolasi antarperusahaan; tambahkan ownership dan policy berbasis pengguna/tenant jika data perlu dipisahkan.
-
-Frontend hanya menggunakan publishable key bersama access token dari Supabase Auth. Service-role key tidak boleh dimasukkan ke frontend.
-
-## 7. Menerapkan skema
-
-1. Buka proyek Supabase yang benar dan pilih **SQL Editor**.
-2. Buka `backend/schema.sql`, salin **seluruh isi file**, lalu jalankan sebagai satu skrip.
-3. Pastikan skrip selesai tanpa error. Policy RLS dan grant berada setelah definisi empat tabel.
-4. Setelah schema diterapkan, login ke aplikasi dengan akun Supabase Auth. Jika policy atau grant berubah kemudian, jalankan ulang bagian SQL tersebut.
-
-> Skrip membuat tabel bila belum ada dan membuat ulang trigger/policy dengan nama yang ditentukan. Perubahan definisi pada tabel yang sudah ada tidak otomatis dimigrasikan oleh `CREATE TABLE IF NOT EXISTS`; gunakan migration `ALTER TABLE` terpisah bila struktur tabel lama berbeda.
+Jangan masukkan service-role key ke frontend atau repository. Untuk instalasi produksi, pastikan bootstrap dijalankan dan verifikasi bahwa tepat satu profil aktif sebelum pemilik login.

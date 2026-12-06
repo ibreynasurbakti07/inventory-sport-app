@@ -1,54 +1,75 @@
-# Sportstock — Aplikasi Persediaan Perlengkapan Olahraga
+# Sportstock — Sistem Persediaan Gudang
 
-Aplikasi web satu halaman untuk mencatat dan mengelola persediaan perlengkapan olahraga.
+Aplikasi persediaan untuk usaha mikro. Fokus pada kuantitas barang, dokumen pembelian/penjualan/retur, stok opname, laporan, dan kartu gudang. Tidak ada produksi, pembayaran, nilai transaksi, atau HPP. Harga jual hanya informasi katalog.
 
-🌐 **Demo website:** [https://ibreynasurbakti07.github.io/inventory-sport-app/](https://ibreynasurbakti07.github.io/inventory-sport-app/)
+## Menjalankan aplikasi
 
-Sportstock membantu memantau stok, kategori, pemasok, dan mutasi barang masuk maupun keluar. Aplikasi dibuat dengan HTML, CSS, dan JavaScript, serta menggunakan Supabase Auth dan PostgreSQL REST API untuk autentikasi dan penyimpanan data.
+1. Buat proyek Supabase dan siapkan autentikasi email/kata sandi. Nonaktifkan pendaftaran publik sebelum aplikasi dipakai.
+2. Jalankan `backend/schema.sql` melalui SQL Editor Supabase. Skrip dapat dijalankan ulang setelah kegagalan parsial; tabel dan data demo yang sudah ada tidak dihapus.
+3. Isi URL proyek dan publishable/anon key pada `frontend/supabase-config.js`. Jangan pernah menaruh service-role key di frontend.
+4. Sajikan folder `frontend` melalui server statis, misalnya Live Server di VS Code.
+5. Untuk pemasangan pertama, buat **satu** akun pemilik melalui Supabase Auth Dashboard. Setelah skema membuat profil akun itu, jalankan SQL bootstrap di bawah. Aplikasi tidak menyediakan pendaftaran, undangan, atau pengelolaan akun.
+6. Masuk dengan akun pemilik. Jika konfirmasi email aktif, konfirmasikan email terlebih dahulu.
 
-Halaman utama repository mengarahkan pengunjung ke aplikasi di folder `frontend`, sehingga link demo di atas tetap dapat digunakan.
+### Bootstrap akun pemilik
 
-## Struktur
+Ganti `owner@example.com` dengan email akun pemilik yang sudah dibuat di Supabase Auth, lalu jalankan di SQL Editor:
 
-```text
-frontend/
-  index.html
-  styles.css
-  app.js
-  supabase-config.js
-backend/
-  schema.sql
-docs/
-  skema-sistem-persediaan.md
+```sql
+do $$
+declare
+  owner_user_id uuid;
+  matching_accounts integer;
+begin
+  select count(*) into matching_accounts
+  from auth.users
+  where lower(email) = lower('owner@example.com');
+
+  if matching_accounts <> 1 then
+    raise exception 'Pastikan tepat satu akun Supabase memiliki email tersebut.';
+  end if;
+
+  select id into owner_user_id
+  from auth.users
+  where lower(email) = lower('owner@example.com');
+
+  if not exists (
+    select 1 from public.user_profiles where user_id = owner_user_id
+  ) then
+    raise exception 'Profil pemilik belum tersedia. Jalankan skema dan periksa trigger profil.';
+  end if;
+
+  update public.user_profiles
+  set role = 'owner',
+      is_active = (user_id = owner_user_id),
+      updated_at = now();
+end
+$$;
 ```
 
-## Menyiapkan Supabase
+Pastikan hanya satu profil aktif:
 
-1. Jalankan `backend/schema.sql` melalui SQL Editor Supabase. Jalankan ulang jika tabel sudah dibuat sebelumnya agar policy RLS terbaru ikut diterapkan.
-2. Pastikan pendaftaran email diaktifkan pada pengaturan **Authentication** Supabase. Aplikasi menyediakan tombol **Daftar** pada layar login.
-3. Buka `frontend/supabase-config.js`. URL proyek sudah terisi; ganti placeholder dengan **publishable key** dari **Project Settings → API Keys**.
-4. Sajikan folder `frontend` melalui server file statis, misalnya ekstensi VS Code Live Server, lalu buka alamat lokal yang diberikan.
-
-Jangan buka `index.html` sebagai `file://`; gunakan alamat `http://localhost` agar permintaan ke Supabase berjalan normal.
-
-## Akses dan keamanan
-
-Daftar atau login menggunakan Supabase Auth. Jika konfirmasi email diwajibkan, klik tautan di email sebelum login. Token sesi disimpan di browser dan diperbarui menggunakan refresh token. RLS mengizinkan CRUD hanya untuk pengguna yang sudah login; semua pengguna login saat ini berbagi data persediaan yang sama.
-
-Frontend hanya memakai publishable key. Jangan masukkan service-role key ke file frontend. Jika service-role key pernah dibagikan atau tertanam di nilai konfigurasi, revoke/rotate key tersebut dari dashboard Supabase.
-
-## Mengunggah ke GitHub
-
-Sebelum mengunggah, pastikan `backend/.env` atau file environment lokal tidak ikut ditambahkan. Aturan tersebut sudah ada di `.gitignore`. `frontend/supabase-config.js` berisi URL proyek dan publishable key yang dirancang untuk dipakai di frontend; keduanya bukan pengganti RLS. Jangan pernah menaruh `service_role` atau `sb_secret_` key di repository atau kode browser.
-
-Dokumentasi ERD dan detail kolom ada di [docs/skema-sistem-persediaan.md](docs/skema-sistem-persediaan.md).
-
-## ERD
-
-```text
-categories 1 ─── * products * ─── 0..1 suppliers
-                         1
-                         └────── * stock_movements
+```sql
+select email, role, is_active
+from public.user_profiles
+where is_active;
 ```
 
-`products` menyimpan stok terkini. Setiap insert pada `stock_movements` otomatis memperbarui stok melalui trigger PostgreSQL; transaksi barang keluar ditolak jika stok tidak mencukupi.
+Skema menolak pembuatan profil akun kedua, termasuk jika beberapa pendaftaran terjadi bersamaan. Profil lama selain pemilik dinonaktifkan oleh bootstrap; akun tersebut tidak dapat membaca atau mengubah data aplikasi. Pemulihan pemilik dilakukan melalui reset kata sandi Supabase, bukan membuat akun pengguna tambahan. Jangan aktifkan kembali profil lain.
+
+## Model akses tunggal
+
+Hanya satu akun aktif **Owner** yang dapat memakai aplikasi. Owner dapat melihat dan menjalankan seluruh alur gudang, termasuk mencatat lalu menyetujui atau menolak dokumennya sendiri. Tidak ada tingkatan Manager, SPV, atau karyawan, serta tidak ada segregation of duties, undangan, atau halaman manajemen pengguna. Profil lama dapat tersimpan untuk jejak akun, tetapi tidak aktif dan tidak mendapat akses ke data persediaan.
+
+Pemeriksaan akses dilakukan di PostgreSQL melalui RLS dan RPC: akun harus merupakan satu-satunya profil aktif dengan tipe Owner. Menyembunyikan navigasi di frontend bukan mekanisme keamanan utama. Dokumen menunggu/ditolak tidak mengubah saldo; Owner memproses dokumen, lalu persetujuan memperbarui saldo dan kartu gudang secara atomik. Penolakan wajib disertai alasan.
+
+## Fitur persediaan
+
+- **Tambah stok** dan **Kurangi stok** pada barang membuat dokumen pembelian/penjualan; saldo hanya berubah setelah dokumen disetujui.
+- Pembelian mencatat vendor, lokasi/kanal, penerima barang, serta akun yang menginput.
+- Stok opname mencatat stok sistem, stok fisik, penghitung, penanggung jawab opname, pencatat akun, dan selisih (`fisik - sistem`).
+- Laporan hanya menghitung dokumen disetujui, serta menampilkan saldo, jumlah masuk/keluar, vendor, penerima, pencatat, dan pemroses. Laporan dan kartu gudang dapat dicetak.
+- Stok tidak dapat dikeluarkan melebihi saldo. Satu dokumen tidak dapat mencantumkan SKU yang sama lebih dari sekali.
+- Seed SQL memuat katalog 63 barang dan riwayat demo pembelian, penjualan, retur, serta stok opname. Saldo demo bukan hasil penghitungan fisik; verifikasi sebelum dipakai operasional.
+
+Skema, ERD, dan alur data tersedia di [docs/skema-sistem-persediaan.md](docs/skema-sistem-persediaan.md).
